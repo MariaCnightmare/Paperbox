@@ -34,3 +34,8 @@ paperbox = "paperbox.cli:app"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.setuptools.packages.find]
+include = ["paperbox*"]
+exclude = ["my_papers*", "doc*", "tests*",".paperbox*"]
+
