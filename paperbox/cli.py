@@ -86,11 +86,29 @@ def search(
     query: str = typer.Argument(..., help="FTS query (SQLite FTS5 syntax)"),
     project: Path = typer.Option(..., "--project", "-p", help="Project directory"),
     top: int = typer.Option(10, "--top", help="Top N results"),
+    snippets: bool = typer.Option(True, "--snippets/--no-snippets", help="Show snippets (FTS5 snippet())"),
+    tokens: int = typer.Option(24, "--tokens", help="Snippet length (approx tokens)"),
 ):
     """Search documents by full-text (SQLite FTS5)."""
     conn = db.connect(project)
     db.init_db(conn)
-    hits = db.search_docs(conn, query, top=top)
+
+    if snippets:
+        hits = db.search_docs_snippet(conn, query, top=top, tokens=tokens)
+        conn.close()
+
+        table = Table(title=f"Search: {query}")
+        table.add_column("Rank", justify="right")
+        table.add_column("ID", justify="right")
+        table.add_column("Score", justify="right")
+        table.add_column("Title", overflow="fold")
+        table.add_column("Snippet", overflow="fold")
+        for i, (doc, score, snip) in enumerate(hits, start=1):
+            table.add_row(str(i), str(doc.id), f"{score:.3f}", doc.title, snip)
+        console.print(table)
+        return
+
+    hits2 = db.search_docs(conn, query, top=top)
     conn.close()
 
     table = Table(title=f"Search: {query}")
@@ -98,9 +116,46 @@ def search(
     table.add_column("ID", justify="right")
     table.add_column("Score", justify="right")
     table.add_column("Title", overflow="fold")
-    for i, (doc, score) in enumerate(hits, start=1):
+    for i, (doc, score) in enumerate(hits2, start=1):
         table.add_row(str(i), str(doc.id), f"{score:.3f}", doc.title)
     console.print(table)
+
+@app.command()
+def cite(
+    query: str = typer.Argument(..., help="FTS query (SQLite FTS5 syntax)"),
+    project: Path = typer.Option(..., "--project", "-p", help="Project directory"),
+    top: int = typer.Option(10, "--top", help="Top N results"),
+    tokens: int = typer.Option(32, "--tokens", help="Snippet length (approx tokens)"),
+):
+    """Generate citation memo in Markdown for a query."""
+    conn = db.connect(project)
+    db.init_db(conn)
+    hits = db.search_docs_snippet(conn, query, top=top, tokens=tokens)
+    conn.close()
+
+    lines: list[str] = []
+    lines.append(f"# Citations: {query}")
+    lines.append("")
+    if not hits:
+        lines.append("_No hits._")
+        md = "\n".join(lines)
+        # Print raw to stdout (not rich formatting)
+        print(md)
+        return
+
+    for (doc, score, snip) in hits:
+        # Markdown-friendly: escape newlines in snippet
+        snip_one_line = " ".join((snip or "").splitlines()).strip()
+        lines.append(f"- **[Doc {doc.id}]** {doc.title}")
+        lines.append(f"  - Score: {score:.3f}")
+        lines.append(f"  - Created: {doc.created_at}")
+        lines.append(f"  - Source: `{doc.source_path}`")
+        if snip_one_line:
+            lines.append(f"  - Snippet: {snip_one_line}")
+        lines.append("")
+
+    md = "\n".join(lines).rstrip() + "\n"
+    print(md)
 
 @app.command()
 def summarize_cmd(
@@ -185,3 +240,4 @@ def graph(
     edges = build_edges(sim, threshold=threshold)
     out = render_graph(nodes, edges, fmt=fmt)  # type: ignore[arg-type]
     console.print(out)
+

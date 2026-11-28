@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import List, Sequence, Tuple
 
@@ -10,10 +11,15 @@ from janome.tokenizer import Tokenizer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from .utils import is_probably_japanese
+# NOTE:
+# - is_probably_japanese() に依存すると「文書の一部に英字が多い」等で誤判定が起き、
+#   英語トークナイズ側に倒れて日本語語彙が消える -> cosine 0 が起き得る。
+# - ここでは "ハイブリッド" にして事故を根絶する。
+# from .utils import is_probably_japanese
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?\.])\s+|\n+")
 _word_re = re.compile(r"[A-Za-z][A-Za-z0-9\-']{1,}")
+_japanese_char_re = re.compile(r"[ぁ-んァ-ン一-龥]")
 
 _JA_TOKENIZER = Tokenizer(wakati=True)
 
@@ -28,7 +34,25 @@ JA_STOP = set([
     "です","ます","する","いる","ある","なる","できる","られる","など","にて","による",
 ])
 
+def _norm(text: str) -> str:
+    # 表記ゆれ（全角英数、互換文字など）を寄せる
+    return unicodedata.normalize("NFKC", text)
+
+def _is_noise_token(tok: str) -> bool:
+    # 記号だらけ/空白だらけを落とす
+    t = tok.strip()
+    if not t:
+        return True
+    # 数字だけ・記号だけを除外
+    if all(ch.isdigit() for ch in t):
+        return True
+    # 日本語/英字/数字いずれも含まない（記号のみ）ならノイズ扱い
+    if not re.search(r"[A-Za-z0-9ぁ-んァ-ン一-龥]", t):
+        return True
+    return False
+
 def split_sentences(text: str) -> List[str]:
+    text = _norm(text)
     raw = [s.strip() for s in _SENT_SPLIT_RE.split(text) if s and s.strip()]
     # merge tiny fragments
     out: List[str] = []
@@ -45,14 +69,48 @@ def split_sentences(text: str) -> List[str]:
     return out
 
 def tokenize(text: str) -> List[str]:
-    if is_probably_japanese(text):
-        tokens = [t for t in _JA_TOKENIZER.tokenize(text) if t.strip()]
-        tokens = [t for t in tokens if t not in JA_STOP and len(t) > 1]
-        return tokens
-    # English-ish
-    tokens = [m.group(0).lower() for m in _word_re.finditer(text)]
-    tokens = [t for t in tokens if t not in EN_STOP and len(t) > 2]
-    return tokens
+    """
+    Hybrid tokenizer:
+      - Japanese: Janome wakati
+      - English-ish: regex words
+    This avoids "doc-level language misclassification" that can cause cosine=0.000.
+    """
+    text = _norm(text)
+
+    toks: List[str] = []
+
+    # 1) Japanese tokens (Janome)
+    try:
+        ja = [t for t in _JA_TOKENIZER.tokenize(text) if t.strip()]
+    except Exception:
+        ja = []
+
+    for t in ja:
+        t = t.strip()
+        if _is_noise_token(t):
+            continue
+        # 日本語が含まれている or 長さ>=2 を基本採用
+        # (Janome は英字断片も返すので、英字のみは英語側に任せてもいいが、
+        #  ここでは落としすぎを避けるため「長さ>=2」も拾う)
+        if t in JA_STOP:
+            continue
+        if len(t) <= 1:
+            continue
+        # 記号比率が高いものは除外（例: "――" 等）
+        if not re.search(r"[A-Za-z0-9ぁ-んァ-ン一-龥]", t):
+            continue
+        toks.append(t)
+
+    # 2) English-ish tokens (regex)
+    en = [m.group(0).lower() for m in _word_re.finditer(text)]
+    for t in en:
+        if t in EN_STOP:
+            continue
+        if len(t) <= 2:
+            continue
+        toks.append(t)
+
+    return toks
 
 def summarize(text: str, sentences: int = 7) -> str:
     sents = split_sentences(text)
@@ -90,15 +148,21 @@ class CompareResult:
     doc1_unique_terms: List[Tuple[str, float]]
     doc2_unique_terms: List[Tuple[str, float]]
 
-def compare_texts(text1: str, text2: str, top_terms: int = 15) -> CompareResult:
-    vec = TfidfVectorizer(
+def _make_vectorizer() -> TfidfVectorizer:
+    return TfidfVectorizer(
         tokenizer=tokenize,
+        token_pattern=None,   # custom tokenizer を使うので無効化（warning抑止）
         lowercase=False,
         min_df=1,
         max_df=0.95,
-        ngram_range=(1,2),
+        ngram_range=(1, 2),
+        sublinear_tf=True,    # 頻出語の支配を弱めて比較を安定化
+        norm="l2",
     )
-    X = vec.fit_transform([text1, text2])
+
+def compare_texts(text1: str, text2: str, top_terms: int = 15) -> CompareResult:
+    vec = _make_vectorizer()
+    X = vec.fit_transform([_norm(text1), _norm(text2)])
     sim = float(cosine_similarity(X[0], X[1])[0][0])
 
     feature_names = np.array(vec.get_feature_names_out())
@@ -125,12 +189,7 @@ def compare_texts(text1: str, text2: str, top_terms: int = 15) -> CompareResult:
     )
 
 def pairwise_similarity(texts: Sequence[str]) -> np.ndarray:
-    vec = TfidfVectorizer(
-        tokenizer=tokenize,
-        lowercase=False,
-        min_df=1,
-        max_df=0.95,
-        ngram_range=(1,2),
-    )
-    X = vec.fit_transform(list(texts))
+    vec = _make_vectorizer()
+    X = vec.fit_transform([_norm(t) for t in texts])
     return cosine_similarity(X)
+

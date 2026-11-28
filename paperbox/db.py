@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 from .constants import DB_FILENAME
 
@@ -47,8 +47,10 @@ class Doc:
     text: str
     created_at: str
 
+
 def project_db_path(project_dir: Path) -> Path:
     return project_dir / DB_FILENAME
+
 
 def connect(project_dir: Path) -> sqlite3.Connection:
     project_dir.mkdir(parents=True, exist_ok=True)
@@ -56,11 +58,21 @@ def connect(project_dir: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     return conn
 
+
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     conn.commit()
 
-def upsert_doc(conn: sqlite3.Connection, *, source_path: str, title: str, sha256: str, text: str, created_at: str) -> Tuple[int, bool]:
+
+def upsert_doc(
+    conn: sqlite3.Connection,
+    *,
+    source_path: str,
+    title: str,
+    sha256: str,
+    text: str,
+    created_at: str,
+) -> Tuple[int, bool]:
     """
     Returns (doc_id, inserted)
     """
@@ -82,10 +94,12 @@ def upsert_doc(conn: sqlite3.Connection, *, source_path: str, title: str, sha256
     conn.commit()
     return int(cur.lastrowid), True
 
+
 def list_docs(conn: sqlite3.Connection) -> Sequence[Doc]:
     cur = conn.execute("SELECT * FROM docs ORDER BY id ASC")
     rows = cur.fetchall()
     return [Doc(**dict(r)) for r in rows]
+
 
 def get_doc(conn: sqlite3.Connection, doc_id: int) -> Optional[Doc]:
     cur = conn.execute("SELECT * FROM docs WHERE id = ?", (doc_id,))
@@ -94,8 +108,11 @@ def get_doc(conn: sqlite3.Connection, doc_id: int) -> Optional[Doc]:
         return None
     return Doc(**dict(row))
 
+
 def search_docs(conn: sqlite3.Connection, query: str, top: int = 10) -> Sequence[Tuple[Doc, float]]:
-    # bm25: smaller is better; convert to score where larger is better
+    """
+    Backward-compatible: returns [(Doc, score)]
+    """
     cur = conn.execute(
         """
         SELECT d.*, bm25(docs_fts) AS bm25
@@ -122,3 +139,52 @@ def search_docs(conn: sqlite3.Connection, query: str, top: int = 10) -> Sequence
         )
         out.append((doc, score))
     return out
+
+
+def search_docs_snippet(
+    conn: sqlite3.Connection,
+    query: str,
+    top: int = 10,
+    *,
+    snippet_col: int = 1,
+    before: str = "⟦",
+    after: str = "⟧",
+    ellipsis: str = " … ",
+    tokens: int = 24,
+) -> Sequence[Tuple[Doc, float, str]]:
+    """
+    Returns [(Doc, score, snippet)].
+    snippet_col: 0=title, 1=text (docs_fts has (title, text))
+    """
+    # bm25: smaller is better; convert to score where larger is better
+    cur = conn.execute(
+        """
+        SELECT
+            d.*,
+            bm25(docs_fts) AS bm25,
+            snippet(docs_fts, ?, ?, ?, ?, ?) AS snip
+        FROM docs_fts
+        JOIN docs d ON docs_fts.rowid = d.id
+        WHERE docs_fts MATCH ?
+        ORDER BY bm25 ASC
+        LIMIT ?
+        """,
+        (snippet_col, before, after, ellipsis, tokens, query, top),
+    )
+    rows = cur.fetchall()
+    out: list[Tuple[Doc, float, str]] = []
+    for r in rows:
+        bm25 = float(r["bm25"])
+        score = 1.0 / (1.0 + max(bm25, 0.0))
+        doc = Doc(
+            id=int(r["id"]),
+            source_path=str(r["source_path"]),
+            title=str(r["title"]),
+            sha256=str(r["sha256"]),
+            text=str(r["text"]),
+            created_at=str(r["created_at"]),
+        )
+        snip = str(r["snip"] or "")
+        out.append((doc, score, snip))
+    return out
+
